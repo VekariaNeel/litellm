@@ -6909,6 +6909,8 @@ def completion(
                 api_base=api_base,
                 deployment_model_info=typed_deployment_model_info,
                 base_model=deployment_base_model,
+                client_api_base=supplied_client_api_base,
+                additional_drop_params=drop_policy(routing_kwargs).additional_drop_params,
             )
             if (
                 responses_api_model_info.get("mode") == "responses"

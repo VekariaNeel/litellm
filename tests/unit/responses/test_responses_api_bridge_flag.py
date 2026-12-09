@@ -1218,6 +1218,146 @@ _GPT_5_6_CHUNKS: Final = (
 )
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "api_base", "api_version", "path"),
+    [
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", None, "/v1/responses"),
+        ("azure", "gpt-6.2-sol", "https://resource.openai.azure.com", "2025-04-01-preview", "/openai/responses"),
+        ("azure_ai", "gpt-6-luna", "https://resource.services.ai.azure.com", None, "/openai/v1/responses"),
+    ],
+)
+@pytest.mark.parametrize("effort", ["max", {"effort": "max"}], ids=["level", "object"])
+def test_max_effort_without_tools_reaches_responses_as_max(
+    provider: str,
+    model: str,
+    api_base: str,
+    api_version: str | None,
+    path: str,
+    effort: str | Mapping[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(host=httpx.URL(api_base).host, path=path).respond(
+        200,
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": model,
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+    response: Final = litellm.completion(
+        model=f"{provider}/{model}",
+        messages=[{"role": "user", "content": "Say ok"}],
+        reasoning_effort=effort,
+        api_base=api_base,
+        api_key="<API_KEY>",
+        api_version=api_version,
+        num_retries=0,
+    )
+
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.read())["reasoning"] == {"effort": "max"}
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "api_base", "effort", "supports_max", "endpoints"),
+    [
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", "high", True, ("/v1/responses",)),
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", None, True, ("/v1/responses",)),
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", "max", False, ("/v1/responses",)),
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", "max", True, ("/v1/chat/completions",)),
+        ("openai", "gpt-6.2-sol", "https://api.openai.com/v1", "max", True, None),
+        ("openai", "gpt-6.2-sol", "https://compatible.example/v1", "max", True, ("/v1/responses",)),
+        ("azure_ai", "gpt-6-luna", "https://resource.inference.ai.azure.com", "max", True, ("/v1/responses",)),
+        ("bedrock", "global.openai.gpt-6-luna", None, "max", True, ("/v1/responses",)),
+    ],
+)
+def test_max_effort_bridge_requires_a_supported_effort_and_endpoint(
+    provider: str,
+    model: str,
+    api_base: str | None,
+    effort: str | None,
+    supports_max: bool,
+    endpoints: tuple[str, ...] | None,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key: Final = model if provider in ("openai", "bedrock") else f"{provider}/{model}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        key,
+        {
+            **litellm.model_cost[key],
+            "mode": "chat",
+            "supports_max_reasoning_effort": supports_max,
+            "supported_endpoints": list(endpoints) if endpoints is not None else None,
+        },
+    )
+
+    info, _ = responses_api_bridge_check(model, provider, api_base=api_base, reasoning_effort=effort)
+
+    assert info["mode"] == "chat"
+
+
+def test_openai_client_at_a_custom_host_keeps_max_effort_on_chat(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post("https://compatible.example/v1/chat/completions").respond(
+        200,
+        json=_GPT_5_6_CHUNKS[0]
+        | {
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+        },
+    )
+
+    with openai.OpenAI(api_key="<API_KEY>", base_url="https://compatible.example/v1") as client:
+        response: Final = litellm.completion(
+            model="openai/gpt-6.2-sol",
+            messages=[{"role": "user", "content": "Say ok"}],
+            reasoning_effort="max",
+            api_base="https://api.openai.com/v1",
+            client=client,
+            num_retries=0,
+        )
+
+    assert json.loads(upstream.calls[0].request.read())["reasoning_effort"] == "max"
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize("effort", ["max", {"effort": "max"}], ids=["level", "object"])
+def test_dropped_max_effort_does_not_route_chat_to_responses(
+    effort: str | Mapping[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = _openai_chat_upstream(respx_mock, stream=False)
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6.2-sol",
+        messages=[{"role": "user", "content": "Say ok"}],
+        reasoning_effort=effort,
+        additional_drop_params=["reasoning_effort"],
+        api_base="https://api.openai.com/v1",
+        api_key="<API_KEY>",
+        num_retries=0,
+    )
+
+    body: Final = json.loads(upstream.calls[0].request.read())
+    assert "reasoning_effort" not in body
+    assert response.choices[0].message.content == "Answer"
+
+
 def _openai_chat_upstream(respx_mock: respx.MockRouter, stream: bool) -> respx.Route:
     route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions")
     if stream:

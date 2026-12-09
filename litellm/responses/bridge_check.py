@@ -484,6 +484,9 @@ def responses_api_bridge_check(
     api_base: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
     base_model: str | None = None,
+    *,
+    client_api_base: str | None = None,
+    additional_drop_params: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, object], str]:
     model_info: dict[str, object] = {}
 
@@ -544,7 +547,9 @@ def responses_api_bridge_check(
         if custom_llm_provider == LlmProviders.AZURE_AI.value
         else model
     )
-    requested_effort: Final = reasoning_effort.get("effort") if isinstance(reasoning_effort, dict) else reasoning_effort
+    requested_effort: Final = (
+        reasoning_effort.get("effort") if isinstance(reasoning_effort, Mapping) else reasoning_effort
+    )
     requested_summary: Final = reasoning_effort.get("summary") if isinstance(reasoning_effort, dict) else None
     reasoning_active: Final = (
         requested_effort != "none"
@@ -560,6 +565,26 @@ def responses_api_bridge_check(
     on_foundry_openai_endpoint: Final = custom_llm_provider == "azure_ai" and azure_ai_supports_native_responses(
         model, api_base
     )
+    supported_endpoints: Final = model_info.get("supported_endpoints")
+    supports_max_on_responses: Final = (
+        model_info.get("supports_max_reasoning_effort") is True
+        and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
+        and "/v1/responses" in supported_endpoints
+    )
+    requests_max: Final = requested_effort == "max" and "reasoning_effort" not in additional_drop_params
+    routes_max_to_responses: Final = (
+        requests_max
+        and supports_max_on_responses
+        and (
+            custom_llm_provider == "azure"
+            or on_foundry_openai_endpoint
+            or _reaches_openai(custom_llm_provider, client_api_base or api_base)
+        )
+    )
+    if routes_max_to_responses:
+        return {**model_info, "mode": "responses"}, model
+
     mantle_series_name: Final = (
         _mantle_responses_series_name(model) if custom_llm_provider == "bedrock_mantle" else None
     )
